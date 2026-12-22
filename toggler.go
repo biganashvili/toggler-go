@@ -7,6 +7,7 @@ package toggler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -21,10 +22,22 @@ import (
 // MinPollInterval is the shortest PollInterval a Provider uses.
 const MinPollInterval = 5 * time.Second
 
+// Mode is how a Provider learns about changes.
+type Mode string
+
+const (
+	// ModePolling fetches the snapshot every PollInterval. The default.
+	ModePolling Mode = "polling"
+	// ModeStreaming keeps a server-sent event stream open, so changes arrive
+	// within seconds, and polls while the stream keeps failing.
+	ModeStreaming Mode = "streaming"
+)
+
 // Options configures a Provider (SPEC §7.1).
 type Options struct {
 	BaseURL        string
 	SDKKey         string
+	Mode           Mode
 	PollInterval   time.Duration
 	Bootstrap      []byte // a snapshot in the GET /sdk/v1/flags format
 	BootstrapFile  string // or the path of a file holding one
@@ -59,6 +72,13 @@ func New(opts Options) (*Provider, error) {
 	if opts.Bootstrap != nil && opts.BootstrapFile != "" {
 		return nil, errors.New("toggler: give Bootstrap or BootstrapFile, not both")
 	}
+	switch opts.Mode {
+	case "":
+		opts.Mode = ModePolling
+	case ModePolling, ModeStreaming:
+	default:
+		return nil, fmt.Errorf("toggler: Mode must be %q or %q, not %q", ModePolling, ModeStreaming, opts.Mode)
+	}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{}
 	}
@@ -79,10 +99,17 @@ func New(opts Options) (*Provider, error) {
 	if opts.StaleAfter == 0 {
 		opts.StaleAfter = 5 * time.Minute
 	}
+	base := strings.TrimRight(opts.BaseURL, "/")
 	ctx, stop := context.WithCancel(context.Background())
 	return &Provider{
-		opts:   opts,
-		client: &client{http: opts.HTTPClient, url: strings.TrimRight(opts.BaseURL, "/") + "/sdk/v1/flags", key: opts.SDKKey, timeout: opts.RequestTimeout},
+		opts: opts,
+		client: &client{
+			http:      opts.HTTPClient,
+			url:       base + "/sdk/v1/flags",
+			streamURL: base + "/sdk/v1/stream",
+			key:       opts.SDKKey,
+			timeout:   opts.RequestTimeout,
+		},
 		log:    opts.Logger,
 		events: make(chan openfeature.Event, 16),
 		ctx:    ctx,
@@ -100,33 +127,44 @@ func (p *Provider) Hooks() []openfeature.Hook { return nil }
 func (p *Provider) EventChannel() <-chan openfeature.Event { return p.events }
 
 // Init loads the bootstrap, if any, which makes the provider READY at once.
-// Otherwise it fetches the first snapshot. Without one it returns an error,
-// which OpenFeature reports as ERROR with a PROVIDER_ERROR event, and keeps
-// retrying in the background: PROVIDER_READY follows the first snapshot
-// (SPEC §7.2.1). Either way it then keeps the snapshot up to date.
+// Otherwise it waits for the first snapshot, from a fetch or the stream,
+// for at most RequestTimeout. Without one it returns an error, which
+// OpenFeature reports as ERROR with a PROVIDER_ERROR event, and keeps trying
+// in the background: PROVIDER_READY follows the first snapshot (SPEC §7.2.1).
+// Either way it then keeps the snapshot up to date.
 func (p *Provider) Init(openfeature.EvaluationContext) error {
 	l := &loop{
-		client:       p.client,
-		current:      &p.current,
-		events:       p.events,
-		log:          p.log,
-		pollInterval: p.opts.PollInterval,
-		staleAfter:   p.opts.StaleAfter,
+		client:         p.client,
+		current:        &p.current,
+		events:         p.events,
+		log:            p.log,
+		mode:           p.opts.Mode,
+		pollInterval:   p.opts.PollInterval,
+		staleAfter:     p.opts.StaleAfter,
+		requestTimeout: p.opts.RequestTimeout,
 	}
-	var err error
-	bootstrap := p.loadBootstrap()
-	if bootstrap != nil {
+	var first chan error
+	if bootstrap := p.loadBootstrap(); bootstrap != nil {
 		p.current.Store(bootstrap)
 		l.status = serving
 	} else {
-		err = l.first(p.ctx)
+		first = make(chan error, 1)
+		l.first = first
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.ctx.Err() == nil { // not shut down meanwhile
-		p.stopped.Go(func() { l.run(p.ctx, bootstrap != nil) })
+		p.stopped.Go(func() { l.run(p.ctx) })
 	}
-	return err
+	p.mu.Unlock()
+	if first == nil {
+		return nil
+	}
+	select {
+	case err := <-first:
+		return err
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	}
 }
 
 // loadBootstrap returns the bootstrap snapshot, or nil if there is none or it

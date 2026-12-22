@@ -8,13 +8,14 @@ on:
 permissions:
   contents: read
 
-# The conformance scenarios this provider supports so far. Streaming (#16)
-# and usage reporting (#29) add theirs.
+# The conformance scenarios this provider supports so far. Usage reporting
+# (#29) adds usage-counts.
 env:
   SCENARIOS: >-
     bootstrap-file-no-server,bootstrap-no-server,cold-start-no-server,
     flag-removed,polling-not-modified,server-down-stale,slow-server,
-    type-mismatch,unauthorized,usage-off,value-changed-polling
+    stream-drops,type-mismatch,unauthorized,usage-off,
+    value-changed-polling,value-changed-streaming
 
 jobs:
   lint:
