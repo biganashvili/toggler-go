@@ -1,0 +1,19 @@
+version: "2"
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+  exclusions:
+    rules:
+      # Tests and the conformance adapter handle throwaway files and
+      # connections.
+      - path: (_test\.go|conformance/)
+        linters: [gosec, errcheck]
+formatters:
+  enable:
+    - gofmt
+    - goimports
