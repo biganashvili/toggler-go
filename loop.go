@@ -2,7 +2,9 @@ package toggler
 
 import (
 	"context"
+	"log/slog"
 	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"github.com/open-feature/go-sdk/openfeature"
@@ -16,112 +18,127 @@ const (
 	rejectedRetry = 5 * time.Minute
 )
 
-// status is the provider's status as its events have reported it.
+// status is what the provider's events have reported so far.
 type status int
 
 const (
-	notReady status = iota // no snapshot yet
-	ready
-	stale   // no successful fetch for StaleAfter
-	errored // the server rejected the SDK key (401)
+	noSnapshot  status = iota
+	serving            // READY
+	stale              // no successful fetch for staleAfter
+	keyRejected        // the server answered 401
 )
 
-// loop keeps the snapshot up to date. Only its goroutine touches its fields,
-// apart from first, which runs before the goroutine starts.
+// loop keeps the snapshot up to date. Its fields belong to one goroutine:
+// Init's, during the first fetch, then the loop's.
 type loop struct {
-	p        *Provider
-	status   status
-	failures int  // failed fetches in a row
-	rejected bool // the last fetch got a 401
-	fetchNow bool // fetch at once instead of after the first delay
-	stale    *time.Timer
+	client       *client
+	current      *atomic.Pointer[snapshot]
+	events       chan<- openfeature.Event
+	log          *slog.Logger
+	pollInterval time.Duration
+	staleAfter   time.Duration
+
+	status       status
+	initializing bool // Init's own result reports READY or ERROR, not an event
+	failures     int  // failed fetches in a row
+	rejected     bool // the last fetch got a 401
+	staleTimer   *time.Timer
 }
 
 // first does the fetch Init waits for.
 func (l *loop) first(ctx context.Context) error {
-	res := l.p.client.fetch(ctx, "")
-	if res.unauthorized {
-		l.reject(ctx, res.err)
-		return res.err
-	}
-	if res.err != nil {
-		l.failures++
-		l.p.log.Warn("toggler: no snapshot yet; retrying in the background", "error", res.err)
-		return res.err
-	}
-	l.p.current.Store(res.snap)
-	l.status = ready
-	return nil
+	l.initializing = true
+	defer func() { l.initializing = false }()
+	return l.fetch(ctx)
 }
 
-func (l *loop) run(ctx context.Context) {
-	first := l.nextDelay()
-	if l.fetchNow {
-		first = 0
+// run fetches until ctx ends: at once if fetchNow, else after the first delay.
+func (l *loop) run(ctx context.Context, fetchNow bool) {
+	delay := l.nextDelay()
+	if fetchNow {
+		delay = 0
 	}
-	timer := time.NewTimer(first)
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
-	l.stale = time.NewTimer(l.p.opts.StaleAfter)
-	defer l.stale.Stop()
+	l.staleTimer = time.NewTimer(l.staleAfter)
+	defer l.staleTimer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-l.stale.C:
-			if l.status == ready {
+		case <-l.staleTimer.C:
+			if l.status == serving {
 				l.status = stale
-				l.p.log.Warn("toggler: no successful fetch for a while; serving the last snapshot", "after", l.p.opts.StaleAfter)
-				l.p.emit(ctx, openfeature.Event{EventType: openfeature.ProviderStale})
+				l.log.Warn("no successful fetch for a while; serving the last snapshot", "after", l.staleAfter)
+				l.emit(ctx, openfeature.ProviderStale, openfeature.ProviderEventDetails{})
 			}
 			continue
 		case <-timer.C:
 		}
-		l.poll(ctx)
+		_ = l.fetch(ctx)
 		timer.Reset(l.nextDelay())
 	}
 }
 
-func (l *loop) poll(ctx context.Context) {
+// fetch fetches the snapshot once and acts on the outcome.
+func (l *loop) fetch(ctx context.Context) error {
 	etag := ""
-	if cur := l.p.current.Load(); cur != nil {
+	if cur := l.current.Load(); cur != nil {
 		etag = cur.etag
 	}
-	res := l.p.client.fetch(ctx, etag)
-	if ctx.Err() != nil {
-		return
-	}
-	if res.unauthorized {
+	res := l.client.fetch(ctx, etag)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case res.unauthorized:
 		l.reject(ctx, res.err)
-		return
+	case res.err != nil:
+		l.fail(res.err)
+	default:
+		l.succeed(ctx, res.snap)
 	}
-	if res.err != nil {
-		l.failures++
-		l.p.log.Warn("toggler: fetching flags failed; keeping the last snapshot", "error", res.err)
-		return
+	return res.err
+}
+
+// succeed serves a new snapshot, if the fetch brought one, and reports READY
+// if that is news.
+func (l *loop) succeed(ctx context.Context, next *snapshot) {
+	l.failures, l.rejected = 0, false
+	if l.staleTimer != nil {
+		l.staleTimer.Reset(l.staleAfter)
 	}
-	l.failures = 0
+	if next != nil {
+		l.replace(ctx, next)
+	}
+	if l.status != serving {
+		l.status = serving
+		if !l.initializing {
+			l.emit(ctx, openfeature.ProviderReady, openfeature.ProviderEventDetails{})
+		}
+	}
+}
+
+// fail keeps the last snapshot and backs off.
+func (l *loop) fail(err error) {
+	l.failures++
 	l.rejected = false
-	l.stale.Reset(l.p.opts.StaleAfter)
-	if res.snap != nil {
-		l.replace(ctx, res.snap)
-	}
-	if l.status != ready {
-		l.status = ready
-		l.p.emit(ctx, openfeature.Event{EventType: openfeature.ProviderReady})
+	if l.current.Load() == nil {
+		l.log.Warn("no snapshot yet; retrying in the background", "error", err)
+	} else {
+		l.log.Warn("fetching flags failed; keeping the last snapshot", "error", err)
 	}
 }
 
 // reject handles a 401: log it, report ERROR once, keep the last snapshot
-// and retry every rejectedRetry. Before Init returns, Init's error reports it.
+// and retry every rejectedRetry.
 func (l *loop) reject(ctx context.Context, err error) {
 	l.rejected = true
-	l.p.log.Error("toggler: the server rejected the SDK key; check it", "error", err, "retry_in", rejectedRetry)
-	if l.status == ready || l.status == stale {
-		l.status = errored
-		l.p.emit(ctx, openfeature.Event{
-			EventType:            openfeature.ProviderError,
-			ProviderEventDetails: openfeature.ProviderEventDetails{Message: err.Error()},
-		})
+	l.log.Error("the server rejected the SDK key; check it", "error", err, "retry_in", rejectedRetry)
+	if l.status != keyRejected {
+		l.status = keyRejected
+		if !l.initializing {
+			l.emit(ctx, openfeature.ProviderError, openfeature.ProviderEventDetails{Message: err.Error()})
+		}
 	}
 }
 
@@ -133,7 +150,7 @@ func (l *loop) nextDelay() time.Duration {
 		return rejectedRetry
 	}
 	if l.failures == 0 {
-		return l.p.opts.PollInterval
+		return l.pollInterval
 	}
 	ceiling := maxBackoff
 	if l.failures < 8 {
@@ -144,14 +161,19 @@ func (l *loop) nextDelay() time.Duration {
 
 // replace serves a new snapshot, and names the flags it changed, if any.
 func (l *loop) replace(ctx context.Context, next *snapshot) {
-	old := l.p.current.Swap(next)
+	old := l.current.Swap(next)
 	if old == nil {
 		return // the first snapshot makes the provider READY; it is no change
 	}
 	if keys := changedKeys(old, next); len(keys) > 0 {
-		l.p.emit(ctx, openfeature.Event{
-			EventType:            openfeature.ProviderConfigChange,
-			ProviderEventDetails: openfeature.ProviderEventDetails{FlagChanges: keys},
-		})
+		l.emit(ctx, openfeature.ProviderConfigChange, openfeature.ProviderEventDetails{FlagChanges: keys})
+	}
+}
+
+// emit sends an event to OpenFeature unless the provider is shutting down.
+func (l *loop) emit(ctx context.Context, typ openfeature.EventType, details openfeature.ProviderEventDetails) {
+	select {
+	case l.events <- openfeature.Event{ProviderName: providerName, EventType: typ, ProviderEventDetails: details}:
+	case <-ctx.Done():
 	}
 }

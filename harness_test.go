@@ -22,12 +22,14 @@ import (
 
 const testKey = "ffs_test"
 
-// server modes
+// serverMode is how the fake server answers.
+type serverMode string
+
 const (
-	up           = "up"
-	down         = "down"         // the connection fails
-	unauthorized = "unauthorized" // every request gets 401
-	hang         = "hang"         // never answers
+	up           serverMode = "up"
+	down         serverMode = "down"         // the connection fails
+	unauthorized serverMode = "unauthorized" // every request gets 401
+	hang         serverMode = "hang"         // never answers
 )
 
 // fakeServer answers GET /sdk/v1/flags in-process (SPEC §4.1). It is the
@@ -36,7 +38,7 @@ type fakeServer struct {
 	mu       sync.Mutex
 	version  int
 	flags    map[string]any
-	mode     string
+	mode     serverMode
 	requests []*http.Request
 	times    []time.Time // when each request arrived, on the fake clock
 }
@@ -54,7 +56,7 @@ func (s *fakeServer) serve(flags map[string]any) {
 	s.flags = flags
 }
 
-func (s *fakeServer) setMode(mode string) {
+func (s *fakeServer) setMode(mode serverMode) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mode = mode
@@ -109,7 +111,7 @@ func (s *fakeServer) RoundTrip(r *http.Request) (*http.Response, error) {
 	return rec.Result(), nil
 }
 
-func (s *fakeServer) handle(w http.ResponseWriter, r *http.Request, mode string) {
+func (s *fakeServer) handle(w http.ResponseWriter, r *http.Request, mode serverMode) {
 	if mode == unauthorized || r.Header.Get("Authorization") != "Bearer "+testKey {
 		w.WriteHeader(http.StatusUnauthorized)
 		return

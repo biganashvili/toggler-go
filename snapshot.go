@@ -8,12 +8,14 @@ import (
 	"slices"
 )
 
-// Flag types as the server names them (SPEC §4.1).
+// flagType is a flag's type as the server names it (SPEC §4.1).
+type flagType string
+
 const (
-	typeBoolean = "boolean"
-	typeString  = "string"
-	typeNumber  = "number"
-	typeObject  = "object"
+	typeBoolean flagType = "boolean"
+	typeString  flagType = "string"
+	typeNumber  flagType = "number"
+	typeObject  flagType = "object"
 )
 
 // snapshot is one version of an environment's flags. It is never changed
@@ -24,7 +26,7 @@ type snapshot struct {
 }
 
 type flag struct {
-	typ string
+	typ flagType
 	raw json.RawMessage // the value as served, for objects and comparison
 	val any             // the decoded value; numbers are json.Number
 }
@@ -32,7 +34,7 @@ type flag struct {
 func parseSnapshot(body []byte) (*snapshot, error) {
 	var doc struct {
 		Flags map[string]struct {
-			Type  string          `json:"type"`
+			Type  flagType        `json:"type"`
 			Value json.RawMessage `json:"value"`
 		} `json:"flags"`
 	}

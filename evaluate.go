@@ -59,7 +59,7 @@ func (p *Provider) ObjectEvaluation(_ context.Context, key string, def any, _ op
 	})
 }
 
-func resolve[T any](p *Provider, key string, def T, typ string, value func(flag) (T, bool)) openfeature.GenericResolutionDetail[T] {
+func resolve[T any](p *Provider, key string, def T, typ flagType, value func(flag) (T, bool)) openfeature.GenericResolutionDetail[T] {
 	snap := p.current.Load()
 	if snap == nil {
 		return failed(def, openfeature.NewProviderNotReadyResolutionError("no snapshot yet"))
@@ -70,7 +70,7 @@ func resolve[T any](p *Provider, key string, def T, typ string, value func(flag)
 	}
 	v, ok := value(f)
 	if f.typ != typ || !ok {
-		return failed(def, openfeature.NewTypeMismatchResolutionError("flag "+key+" is a "+f.typ))
+		return failed(def, openfeature.NewTypeMismatchResolutionError("flag "+key+" is a "+string(f.typ)))
 	}
 	return openfeature.GenericResolutionDetail[T]{
 		Value:                    v,

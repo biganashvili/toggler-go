@@ -287,7 +287,7 @@ func TestARejectedKeyIsAnErrorThatKeepsTheLastValuesAndRetriesEveryFiveMinutes(t
 
 		rejected := srv.requestCount() - 1
 		advance(16 * time.Minute)
-		wantGaps(t, srv.gaps(rejected + 1), 3, 5*time.Minute)
+		wantGaps(t, srv.gaps(rejected+1), 3, 5*time.Minute)
 		if a.status() != openfeature.ErrorState || a.eventCount(openfeature.ProviderError) != 1 || a.eventCount(openfeature.ProviderStale) != 0 {
 			t.Fatalf("still rejected: status %s, %d PROVIDER_ERROR, %d PROVIDER_STALE; want ERROR, 1, 0",
 				a.status(), a.eventCount(openfeature.ProviderError), a.eventCount(openfeature.ProviderStale))
@@ -311,6 +311,9 @@ func TestARejectedKeyAtStartupRetriesEveryFiveMinutes(t *testing.T) {
 			t.Fatalf("init: err %v, status %s; want an error and ERROR", a.initErr, a.status())
 		}
 		advance(11 * time.Minute)
+		if n := a.eventCount(openfeature.ProviderError); n != 1 {
+			t.Errorf("%d PROVIDER_ERROR events, want 1: Init's", n)
+		}
 		wantGaps(t, srv.gaps(1), 2, 5*time.Minute)
 	})
 }
@@ -498,6 +501,69 @@ func TestChangingAnObjectValueDoesNotChangeTheFlag(t *testing.T) {
 		a.object("pricing-config", nil).Value.(map[string]any)["tier"] = "free"
 		if m := a.object("pricing-config", nil).Value.(map[string]any); m["tier"] != "pro" {
 			t.Fatalf("tier %v after a caller changed its copy, want pro", m["tier"])
+		}
+	})
+}
+
+func TestANetworkFailureAfterARejectedKeyBacksOffAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newFakeServer()
+		srv.serve(map[string]any{"new-checkout": true})
+		_ = start(t, srv, toggler.Options{PollInterval: 5 * time.Second})
+
+		srv.setMode(unauthorized)
+		advance(5 * time.Second)
+		srv.setMode(down)
+		advance(5 * time.Minute) // the 401 retry fails to connect
+		failed := srv.requestCount()
+		advance(2 * time.Second)
+		if gaps := srv.gaps(failed); len(gaps) != 1 || gaps[0] > 2*time.Second {
+			t.Fatalf("requests after a connection failure following a 401: %v, want one within 2s", gaps)
+		}
+	})
+}
+
+func TestARejectedKeyBeforeTheFirstSnapshotIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newFakeServer()
+		srv.setMode(down)
+		a := start(t, srv, toggler.Options{})
+
+		srv.setMode(unauthorized)
+		advance(time.Minute)
+		if n := a.eventCount(openfeature.ProviderError); n != 2 {
+			t.Fatalf("%d PROVIDER_ERROR events, want 2: the failed init, then the 401", n)
+		}
+		advance(11 * time.Minute)
+		if n := a.eventCount(openfeature.ProviderError); n != 2 {
+			t.Fatalf("%d PROVIDER_ERROR events after more 401s, want still 2", n)
+		}
+	})
+}
+
+func TestShutdownDuringAHangingFirstFetchStopsEverything(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newFakeServer()
+		srv.setMode(hang)
+		p, err := toggler.New(toggler.Options{BaseURL: "http://toggler.test", SDKKey: testKey, HTTPClient: &http.Client{Transport: srv}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		initDone := make(chan error, 1)
+		go func() { initDone <- p.Init(openfeature.EvaluationContext{}) }()
+		synctest.Wait() // Init waits on the hanging server
+
+		p.Shutdown()
+		synctest.Wait()
+		select {
+		case <-initDone:
+		default:
+			t.Fatal("Init still waiting after Shutdown")
+		}
+		before := srv.requestCount()
+		advance(time.Hour)
+		if n := srv.requestCount() - before; n != 0 {
+			t.Fatalf("%d requests after Shutdown, want 0", n)
 		}
 	})
 }

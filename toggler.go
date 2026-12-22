@@ -34,6 +34,8 @@ type Options struct {
 	Logger         *slog.Logger
 }
 
+const providerName = "toggler"
+
 // Provider is an OpenFeature provider.
 type Provider struct {
 	opts    Options
@@ -42,6 +44,8 @@ type Provider struct {
 	current atomic.Pointer[snapshot] // nil until the first snapshot
 	events  chan openfeature.Event
 
+	ctx      context.Context // ends at Shutdown
+	mu       sync.Mutex      // orders starting the loop against Shutdown
 	stop     context.CancelFunc
 	stopped  sync.WaitGroup
 	stopOnce sync.Once
@@ -61,11 +65,12 @@ func New(opts Options) (*Provider, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	opts.Logger = opts.Logger.With("provider", providerName)
 	switch {
 	case opts.PollInterval == 0:
 		opts.PollInterval = 30 * time.Second
 	case opts.PollInterval < MinPollInterval:
-		opts.Logger.Warn("toggler: PollInterval is below the minimum; using the minimum", "given", opts.PollInterval, "minimum", MinPollInterval)
+		opts.Logger.Warn("PollInterval is below the minimum; using the minimum", "given", opts.PollInterval, "minimum", MinPollInterval)
 		opts.PollInterval = MinPollInterval
 	}
 	if opts.RequestTimeout == 0 {
@@ -74,16 +79,19 @@ func New(opts Options) (*Provider, error) {
 	if opts.StaleAfter == 0 {
 		opts.StaleAfter = 5 * time.Minute
 	}
+	ctx, stop := context.WithCancel(context.Background())
 	return &Provider{
 		opts:   opts,
 		client: &client{http: opts.HTTPClient, url: strings.TrimRight(opts.BaseURL, "/") + "/sdk/v1/flags", key: opts.SDKKey, timeout: opts.RequestTimeout},
 		log:    opts.Logger,
 		events: make(chan openfeature.Event, 16),
+		ctx:    ctx,
+		stop:   stop,
 	}, nil
 }
 
 // Metadata names the provider.
-func (p *Provider) Metadata() openfeature.Metadata { return openfeature.Metadata{Name: "toggler"} }
+func (p *Provider) Metadata() openfeature.Metadata { return openfeature.Metadata{Name: providerName} }
 
 // Hooks returns no hooks.
 func (p *Provider) Hooks() []openfeature.Hook { return nil }
@@ -97,18 +105,27 @@ func (p *Provider) EventChannel() <-chan openfeature.Event { return p.events }
 // retrying in the background: PROVIDER_READY follows the first snapshot
 // (SPEC §7.2.1). Either way it then keeps the snapshot up to date.
 func (p *Provider) Init(openfeature.EvaluationContext) error {
-	ctx, stop := context.WithCancel(context.Background())
-	p.stop = stop
-	l := &loop{p: p}
-	var err error
-	if snap := p.loadBootstrap(); snap != nil {
-		p.current.Store(snap)
-		l.status = ready
-		l.fetchNow = true
-	} else {
-		err = l.first(ctx)
+	l := &loop{
+		client:       p.client,
+		current:      &p.current,
+		events:       p.events,
+		log:          p.log,
+		pollInterval: p.opts.PollInterval,
+		staleAfter:   p.opts.StaleAfter,
 	}
-	p.stopped.Go(func() { l.run(ctx) })
+	var err error
+	bootstrap := p.loadBootstrap()
+	if bootstrap != nil {
+		p.current.Store(bootstrap)
+		l.status = serving
+	} else {
+		err = l.first(p.ctx)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() == nil { // not shut down meanwhile
+		p.stopped.Go(func() { l.run(p.ctx, bootstrap != nil) })
+	}
 	return err
 }
 
@@ -120,7 +137,7 @@ func (p *Provider) loadBootstrap() *snapshot {
 		source = p.opts.BootstrapFile
 		var err error
 		if body, err = os.ReadFile(p.opts.BootstrapFile); err != nil {
-			p.log.Error("toggler: can't read the bootstrap file; starting without it", "error", err)
+			p.log.Error("can't read the bootstrap file; starting without it", "error", err)
 			return nil
 		}
 	}
@@ -129,7 +146,7 @@ func (p *Provider) loadBootstrap() *snapshot {
 	}
 	snap, err := parseSnapshot(body)
 	if err != nil {
-		p.log.Error("toggler: can't use the bootstrap; starting without it", "source", source, "error", err)
+		p.log.Error("can't use the bootstrap; starting without it", "source", source, "error", err)
 		return nil
 	}
 	return snap
@@ -138,18 +155,9 @@ func (p *Provider) loadBootstrap() *snapshot {
 // Shutdown stops the background work.
 func (p *Provider) Shutdown() {
 	p.stopOnce.Do(func() {
-		if p.stop != nil {
-			p.stop()
-		}
+		p.mu.Lock()
+		p.stop()
+		p.mu.Unlock()
 		p.stopped.Wait()
 	})
-}
-
-// emit sends an event to OpenFeature unless the provider is shutting down.
-func (p *Provider) emit(ctx context.Context, e openfeature.Event) {
-	e.ProviderName = p.Metadata().Name
-	select {
-	case p.events <- e:
-	case <-ctx.Done():
-	}
 }

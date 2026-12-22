@@ -221,37 +221,32 @@ func (a *adapter) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, errors.New("no provider; call /init first"))
 		return
 	}
-	ctx, c, ec := r.Context(), inst.client, openfeature.EvaluationContext{}
+	c, ctx := inst.client, r.Context()
 	var (
 		out evaluateResponse
-		d   openfeature.ResolutionDetail
 		err error
 	)
 	switch req.Type {
 	case "boolean":
-		var def bool
-		if err = json.Unmarshal(req.Default, &def); err == nil {
-			res, _ := c.BooleanValueDetails(ctx, req.Flag, def, ec)
-			out.Value, d = res.Value, res.ResolutionDetail
-		}
+		out, err = evaluate(req.Default, func(def bool) (bool, openfeature.ResolutionDetail) {
+			d, _ := c.BooleanValueDetails(ctx, req.Flag, def, openfeature.EvaluationContext{})
+			return d.Value, d.ResolutionDetail
+		})
 	case "string":
-		var def string
-		if err = json.Unmarshal(req.Default, &def); err == nil {
-			res, _ := c.StringValueDetails(ctx, req.Flag, def, ec)
-			out.Value, d = res.Value, res.ResolutionDetail
-		}
+		out, err = evaluate(req.Default, func(def string) (string, openfeature.ResolutionDetail) {
+			d, _ := c.StringValueDetails(ctx, req.Flag, def, openfeature.EvaluationContext{})
+			return d.Value, d.ResolutionDetail
+		})
 	case "number":
-		var def float64
-		if err = json.Unmarshal(req.Default, &def); err == nil {
-			res, _ := c.FloatValueDetails(ctx, req.Flag, def, ec)
-			out.Value, d = res.Value, res.ResolutionDetail
-		}
+		out, err = evaluate(req.Default, func(def float64) (float64, openfeature.ResolutionDetail) {
+			d, _ := c.FloatValueDetails(ctx, req.Flag, def, openfeature.EvaluationContext{})
+			return d.Value, d.ResolutionDetail
+		})
 	case "object":
-		var def any
-		if err = json.Unmarshal(req.Default, &def); err == nil {
-			res, _ := c.ObjectValueDetails(ctx, req.Flag, def, ec)
-			out.Value, d = res.Value, res.ResolutionDetail
-		}
+		out, err = evaluate(req.Default, func(def any) (any, openfeature.ResolutionDetail) {
+			d, _ := c.ObjectValueDetails(ctx, req.Flag, def, openfeature.EvaluationContext{})
+			return d.Value, d.ResolutionDetail
+		})
 	default:
 		err = fmt.Errorf("unknown type %q", req.Type)
 	}
@@ -259,8 +254,17 @@ func (a *adapter) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	out.Reason, out.ErrorCode = string(d.Reason), string(d.ErrorCode)
 	writeJSON(w, out)
+}
+
+// evaluate decodes the default as T and runs one OpenFeature evaluation.
+func evaluate[T any](rawDefault json.RawMessage, details func(T) (T, openfeature.ResolutionDetail)) (evaluateResponse, error) {
+	var def T
+	if err := json.Unmarshal(rawDefault, &def); err != nil {
+		return evaluateResponse{}, fmt.Errorf("default: %w", err)
+	}
+	v, d := details(def)
+	return evaluateResponse{Value: v, Reason: string(d.Reason), ErrorCode: string(d.ErrorCode)}, nil
 }
 
 func (a *adapter) handleStatus(w http.ResponseWriter, _ *http.Request) {

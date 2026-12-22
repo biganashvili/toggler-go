@@ -21,7 +21,6 @@ type client struct {
 
 type fetchResult struct {
 	snap         *snapshot // nil when not modified or failed
-	notModified  bool
 	unauthorized bool
 	err          error
 }
@@ -49,7 +48,7 @@ func (c *client) fetch(ctx context.Context, etag string) fetchResult {
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotModified:
-		return fetchResult{notModified: true}
+		return fetchResult{} // not modified
 	case http.StatusUnauthorized:
 		return fetchResult{unauthorized: true, err: fmt.Errorf("fetching flags: the SDK key was rejected (401)")}
 	default:
