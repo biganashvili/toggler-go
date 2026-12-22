@@ -267,3 +267,39 @@ func TestInitGivesUpOnAStreamWithoutASnapshotAfterTheRequestTimeout(t *testing.T
 		}
 	})
 }
+
+func TestInitWaitsAtMostTheRequestTimeoutInAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newFakeServer()
+		srv.serve(map[string]any{"new-checkout": true})
+		srv.withhold = true
+		srv.headerDelay = 2 * time.Second // the answer takes 2s, then no snapshot
+		begun := time.Now()
+		a := start(t, srv, toggler.Options{Mode: toggler.ModeStreaming, RequestTimeout: 3 * time.Second})
+
+		if took := time.Since(begun); a.initErr == nil || took != 3*time.Second {
+			t.Fatalf("Init returned %v after %s, want an error after 3s in all", a.initErr, took)
+		}
+	})
+}
+
+func TestInitGivesUpOnAStreamWhoseSnapshotCantBeRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := newFakeServer()
+		srv.serve(map[string]any{"new-checkout": true})
+		srv.garble = true
+		begun := time.Now()
+		a := start(t, srv, toggler.Options{Mode: toggler.ModeStreaming, RequestTimeout: 3 * time.Second})
+
+		if took := time.Since(begun); a.initErr == nil || took > 3*time.Second {
+			t.Fatalf("Init returned %v after %s, want an error within 3s", a.initErr, took)
+		}
+		if !a.logged("can't be read") {
+			t.Errorf("the unreadable snapshot was not logged:\n%s", a.logs)
+		}
+		advance(3 * time.Second)
+		if n := len(srv.streamRequests()); n < 2 {
+			t.Errorf("%d stream requests, want a reconnect after the unreadable snapshot", n)
+		}
+	})
+}

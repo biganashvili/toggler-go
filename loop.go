@@ -3,6 +3,7 @@ package toggler
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
@@ -39,19 +40,18 @@ const (
 
 // loop keeps the snapshot up to date. Its fields belong to its goroutine.
 type loop struct {
-	client         *client
-	current        *atomic.Pointer[snapshot]
-	events         chan<- openfeature.Event
-	log            *slog.Logger
-	mode           Mode
-	pollInterval   time.Duration
-	staleAfter     time.Duration
-	requestTimeout time.Duration
+	client  *client
+	current *atomic.Pointer[snapshot]
+	events  chan<- openfeature.Event
+	log     *slog.Logger
+	opts    Options
 
-	// first receives the outcome of the first attempt, which Init returns;
-	// nil once sent, or when Init doesn't wait (a bootstrap). Until then Init's
-	// result reports READY or ERROR, so no event does.
-	first chan<- error
+	// first receives the outcome of the first attempt, which Init returns, by
+	// firstDeadline at the latest; nil once sent, or when Init doesn't wait
+	// (a bootstrap). Until then Init's result reports READY or ERROR, so no
+	// event does.
+	first         chan<- error
+	firstDeadline time.Time
 
 	status         status
 	failures       int  // failed fetches in a row
@@ -62,9 +62,10 @@ type loop struct {
 }
 
 func (l *loop) run(ctx context.Context) {
-	l.staleTimer = time.NewTimer(l.staleAfter)
+	l.firstDeadline = time.Now().Add(l.opts.RequestTimeout)
+	l.staleTimer = time.NewTimer(l.opts.StaleAfter)
 	defer l.staleTimer.Stop()
-	if l.mode == ModeStreaming {
+	if l.opts.Mode == ModeStreaming {
 		l.runStreaming(ctx)
 	} else {
 		l.runPolling(ctx)
@@ -74,7 +75,7 @@ func (l *loop) run(ctx context.Context) {
 func (l *loop) runPolling(ctx context.Context) {
 	for {
 		l.reportFirst(l.fetch(ctx))
-		if !l.sleep(ctx, l.nextDelay()) {
+		if !l.sleep(ctx, l.delay(l.failures, l.opts.PollInterval)) {
 			return
 		}
 	}
@@ -89,7 +90,7 @@ func (l *loop) runStreaming(ctx context.Context) {
 				return
 			}
 		}
-		l.stream(ctx)
+		l.reportFirst(l.stream(ctx))
 		if !l.sleep(ctx, l.reconnectDelay()) {
 			return
 		}
@@ -105,7 +106,7 @@ func (l *loop) pollFor(ctx context.Context, d time.Duration) bool {
 		if rest <= 0 {
 			return ctx.Err() == nil
 		}
-		if !l.sleep(ctx, min(l.nextDelay(), rest)) {
+		if !l.sleep(ctx, min(l.delay(l.failures, l.opts.PollInterval), rest)) {
 			return false
 		}
 	}
@@ -140,8 +141,7 @@ func (l *loop) fetch(ctx context.Context) error {
 	case res.unauthorized:
 		l.reject(ctx, res.err)
 	case res.err != nil:
-		l.failures++
-		l.fail(res.err)
+		l.fail(&l.failures, res.err)
 	default:
 		l.succeed(ctx, res.snap)
 	}
@@ -149,29 +149,13 @@ func (l *loop) fetch(ctx context.Context) error {
 }
 
 // stream opens the stream once and serves its events until it ends, goes
-// quiet for streamIdle, or ctx ends.
-func (l *loop) stream(ctx context.Context) {
-	lastID := ""
-	if cur := l.current.Load(); l.streamed && cur != nil {
-		lastID = strconv.FormatInt(cur.version, 10)
+// quiet for streamIdle, or ctx ends. It returns why no snapshot arrived, if
+// none did, for Init.
+func (l *loop) stream(ctx context.Context) error {
+	body, err := l.connect(ctx)
+	if body == nil {
+		return err
 	}
-	body, res := l.client.openStream(ctx, lastID)
-	switch {
-	case ctx.Err() != nil:
-		return
-	case res.unauthorized:
-		l.reject(ctx, res.err)
-		l.reportFirst(res.err)
-		return
-	case res.err != nil:
-		l.streamFailures++
-		l.fail(res.err)
-		l.reportFirst(res.err)
-		return
-	}
-	l.streamed, l.streamFailures = true, 0
-	l.succeed(ctx, nil) // the server is there and accepts the key
-
 	sctx, cancel := context.WithCancel(ctx)
 	events := make(chan sseEvent)
 	var reader sync.WaitGroup
@@ -184,43 +168,66 @@ func (l *loop) stream(ctx context.Context) {
 
 	idle := time.NewTimer(streamIdle)
 	defer idle.Stop()
-	var firstWait <-chan time.Time // Init waits at most requestTimeout
+	var firstWait <-chan time.Time
 	if l.first != nil {
-		t := time.NewTimer(l.requestTimeout)
+		t := time.NewTimer(time.Until(l.firstDeadline))
 		defer t.Stop()
 		firstWait = t.C
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-l.staleTimer.C:
 			l.goStale(ctx)
 		case <-firstWait:
 			l.reportFirst(errors.New("no snapshot from the stream within the request timeout"))
 		case <-idle.C:
 			l.log.Warn("no event or heartbeat on the stream; reconnecting", "after", streamIdle)
-			return
+			return errors.New("the stream went quiet")
 		case ev, ok := <-events:
 			if !ok {
 				l.log.Info("the stream ended; reconnecting")
-				l.reportFirst(errors.New("the stream ended before the first snapshot"))
-				return
+				return errors.New("the stream ended")
 			}
 			idle.Reset(streamIdle)
-			if ev.ping || ev.typ != "snapshot" {
+			switch {
+			case ev.ping:
 				l.succeed(ctx, nil)
-				continue
+			case ev.typ == snapshotEvent:
+				snap, err := parseSnapshot(ev.data)
+				if err != nil {
+					l.log.Error("the stream sent a snapshot that can't be read; reconnecting", "error", err)
+					return err
+				}
+				l.succeed(ctx, snap)
+				l.reportFirst(nil)
 			}
-			snap, err := parseSnapshot(ev.data)
-			if err != nil {
-				l.log.Error("the stream sent a snapshot that can't be read; reconnecting", "error", err)
-				return
-			}
-			l.succeed(ctx, snap)
-			l.reportFirst(nil)
 		}
 	}
+}
+
+// connect opens the stream, resuming after the current snapshot's version if
+// a stream has been open before. It returns nil and why if it can't.
+func (l *loop) connect(ctx context.Context) (io.ReadCloser, error) {
+	lastID := ""
+	if cur := l.current.Load(); l.streamed && cur != nil {
+		lastID = strconv.FormatInt(cur.version, 10)
+	}
+	body, res := l.client.openStream(ctx, lastID)
+	switch {
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case res.unauthorized:
+		l.reject(ctx, res.err)
+		return nil, res.err
+	case res.err != nil:
+		l.fail(&l.streamFailures, res.err)
+		return nil, res.err
+	}
+	l.streamed, l.streamFailures = true, 0
+	l.succeed(ctx, nil) // the server is there and accepts the key
+	return body, nil
 }
 
 // reportFirst gives Init the outcome of the first attempt, once.
@@ -236,7 +243,7 @@ func (l *loop) reportFirst(err error) {
 // reports READY if that is news.
 func (l *loop) succeed(ctx context.Context, next *snapshot) {
 	l.failures, l.rejected = 0, false
-	l.staleTimer.Reset(l.staleAfter)
+	l.staleTimer.Reset(l.opts.StaleAfter)
 	if next != nil {
 		l.replace(ctx, next)
 	}
@@ -248,8 +255,10 @@ func (l *loop) succeed(ctx context.Context, next *snapshot) {
 	}
 }
 
-// fail keeps the last snapshot; the caller counts the failure for backoff.
-func (l *loop) fail(err error) {
+// fail counts a failed fetch or connection in failures, for backoff, and
+// keeps the last snapshot.
+func (l *loop) fail(failures *int, err error) {
+	*failures++
 	l.rejected = false
 	if l.current.Load() == nil {
 		l.log.Warn("no snapshot yet; retrying in the background", "error", err)
@@ -271,37 +280,38 @@ func (l *loop) reject(ctx context.Context, err error) {
 	}
 }
 
+// goStale reports STALE when the stale timer fires while serving: nothing
+// has come from the server for StaleAfter (SPEC §7.2.5).
 func (l *loop) goStale(ctx context.Context) {
 	if l.status == serving {
 		l.status = stale
-		l.log.Warn("no successful fetch for a while; serving the last snapshot", "after", l.staleAfter)
+		l.log.Warn("nothing from the server for a while; serving the last snapshot", "after", l.opts.StaleAfter)
 		l.emit(ctx, openfeature.ProviderStale, openfeature.ProviderEventDetails{})
 	}
 }
 
-// nextDelay is the poll interval after a success, rejectedRetry after a 401,
-// and backoff after other failures.
-func (l *loop) nextDelay() time.Duration {
+// delay is how long to wait before the next attempt: rejectedRetry after a
+// 401, healthy when failures is zero, and backoff after failures.
+func (l *loop) delay(failures int, healthy time.Duration) time.Duration {
 	switch {
 	case l.rejected:
 		return rejectedRetry
-	case l.failures == 0:
-		return l.pollInterval
+	case failures == 0:
+		return healthy
 	default:
-		return backoff(l.failures)
+		return backoff(failures)
 	}
 }
 
-// reconnectDelay is how long to wait before the next stream connection.
+// reconnectDelay is how long to wait before the next stream connection:
+// none once falling back, as runStreaming polls instead, and otherwise
+// backoff even after a clean end, so a server that keeps dropping streams
+// isn't hammered.
 func (l *loop) reconnectDelay() time.Duration {
-	switch {
-	case l.rejected:
-		return rejectedRetry
-	case l.streamFailures >= maxStreamFailures:
-		return 0 // runStreaming polls instead
-	default:
-		return backoff(l.streamFailures + 1)
+	if l.streamFailures >= maxStreamFailures {
+		return 0
 	}
+	return l.delay(l.streamFailures+1, 0)
 }
 
 // backoff is exponential with jitter, between minBackoff and maxBackoff:

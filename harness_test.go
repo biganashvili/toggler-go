@@ -47,6 +47,8 @@ type fakeServer struct {
 	streamRefused bool          // /sdk/v1/stream answers 503
 	pingEvery     time.Duration // heartbeat interval; 0 sends none
 	withhold      bool          // streams send no snapshots, only pings
+	garble        bool          // streams send snapshots that aren't JSON
+	headerDelay   time.Duration // how long a stream takes to answer
 	streams       map[*fakeStream]struct{}
 }
 
@@ -100,28 +102,18 @@ func (s *fakeServer) setPingEvery(d time.Duration) {
 
 // streamRequests returns the Last-Event-ID header of every stream request.
 func (s *fakeServer) streamRequests() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	reqs, _ := s.requestsTo("/sdk/v1/stream")
 	out := []string{}
-	for _, r := range s.requests {
-		if r.URL.Path == "/sdk/v1/stream" {
-			out = append(out, r.Header.Get("Last-Event-ID"))
-		}
+	for _, r := range reqs {
+		out = append(out, r.Header.Get("Last-Event-ID"))
 	}
 	return out
 }
 
 // pathTimes returns when each request to path arrived.
 func (s *fakeServer) pathTimes(path string) []time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []time.Time
-	for i, r := range s.requests {
-		if r.URL.Path == path {
-			out = append(out, s.times[i])
-		}
-	}
-	return out
+	_, times := s.requestsTo(path)
+	return times
 }
 
 func (s *fakeServer) setMode(mode serverMode) {
@@ -130,15 +122,26 @@ func (s *fakeServer) setMode(mode serverMode) {
 	s.mode = mode
 }
 
-// flagRequests returns the If-None-Match header of every flags request.
-func (s *fakeServer) flagRequests() []string {
+// requestsTo returns the requests to path, and when each arrived.
+func (s *fakeServer) requestsTo(path string) ([]*http.Request, []time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []string
-	for _, r := range s.requests {
-		if r.URL.Path == "/sdk/v1/flags" {
-			out = append(out, r.Header.Get("If-None-Match"))
+	var reqs []*http.Request
+	var times []time.Time
+	for i, r := range s.requests {
+		if r.URL.Path == path {
+			reqs, times = append(reqs, r), append(times, s.times[i])
 		}
+	}
+	return reqs, times
+}
+
+// flagRequests returns the If-None-Match header of every flags request.
+func (s *fakeServer) flagRequests() []string {
+	reqs, _ := s.requestsTo("/sdk/v1/flags")
+	var out []string
+	for _, r := range reqs {
+		out = append(out, r.Header.Get("If-None-Match"))
 	}
 	return out
 }
@@ -187,6 +190,12 @@ func (s *fakeServer) RoundTrip(r *http.Request) (*http.Response, error) {
 // and pings.
 func (s *fakeServer) openStream(r *http.Request) *http.Response {
 	s.mu.Lock()
+	delay := s.headerDelay
+	s.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.streamRefused {
 		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}
@@ -198,7 +207,7 @@ func (s *fakeServer) openStream(r *http.Request) *http.Response {
 		sent = id
 	}
 	pr, pw := io.Pipe()
-	pingEvery, withhold := s.pingEvery, s.withhold
+	pingEvery, withhold, garble := s.pingEvery, s.withhold, s.garble
 	go func() {
 		defer func() {
 			_ = pw.Close()
@@ -216,6 +225,9 @@ func (s *fakeServer) openStream(r *http.Request) *http.Response {
 			s.mu.Lock()
 			version, body := s.version, snapshotJSON(s.version, s.flags)
 			s.mu.Unlock()
+			if garble {
+				body = []byte("{not json")
+			}
 			if version > sent && !withhold {
 				if _, err := fmt.Fprintf(pw, "event: snapshot\nid: %d\ndata: %s\n\n", version, body); err != nil {
 					return
@@ -305,7 +317,7 @@ type app struct {
 	t       *testing.T
 	api     *openfeature.EvaluationAPI
 	client  *openfeature.Client
-	logs    *bytes.Buffer
+	logs    *lockedWriter
 	initErr error
 
 	mu     sync.Mutex
@@ -322,12 +334,12 @@ func start(t *testing.T, srv *fakeServer, opts toggler.Options) *app {
 	if opts.SDKKey == "" {
 		opts.SDKKey = testKey
 	}
-	logs := &bytes.Buffer{}
+	logs := &lockedWriter{w: &bytes.Buffer{}}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Transport: srv}
 	}
 	if opts.Logger == nil {
-		opts.Logger = slog.New(slog.NewTextHandler(&lockedWriter{w: logs}, nil))
+		opts.Logger = slog.New(slog.NewTextHandler(logs, nil))
 	}
 	p, err := toggler.New(opts)
 	if err != nil {
@@ -421,6 +433,16 @@ func (a *app) object(flag string, def any) openfeature.InterfaceEvaluationDetail
 
 func (a *app) logged(substr string) bool {
 	return strings.Contains(a.logs.String(), substr)
+}
+
+// String returns what was written, if w is a bytes.Buffer.
+func (l *lockedWriter) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, ok := l.w.(*bytes.Buffer); ok {
+		return b.String()
+	}
+	return ""
 }
 
 type lockedWriter struct {

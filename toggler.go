@@ -134,14 +134,11 @@ func (p *Provider) EventChannel() <-chan openfeature.Event { return p.events }
 // Either way it then keeps the snapshot up to date.
 func (p *Provider) Init(openfeature.EvaluationContext) error {
 	l := &loop{
-		client:         p.client,
-		current:        &p.current,
-		events:         p.events,
-		log:            p.log,
-		mode:           p.opts.Mode,
-		pollInterval:   p.opts.PollInterval,
-		staleAfter:     p.opts.StaleAfter,
-		requestTimeout: p.opts.RequestTimeout,
+		client:  p.client,
+		current: &p.current,
+		events:  p.events,
+		log:     p.log,
+		opts:    p.opts,
 	}
 	var first chan error
 	if bootstrap := p.loadBootstrap(); bootstrap != nil {

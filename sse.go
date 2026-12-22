@@ -7,11 +7,14 @@ import (
 	"io"
 )
 
+// snapshotEvent is the type of the events that carry a snapshot (SPEC §4.2).
+// Their id is the snapshot's version, which the snapshot also holds.
+const snapshotEvent = "snapshot"
+
 // sseEvent is one server-sent event, or a heartbeat comment (SPEC §4.2).
 type sseEvent struct {
 	ping bool // a ": ping" comment
 	typ  string
-	id   string
 	data []byte
 }
 
@@ -54,8 +57,6 @@ func readEvents(ctx context.Context, body io.Reader, out chan<- sseEvent) {
 		switch string(field) {
 		case "event":
 			ev.typ = string(value)
-		case "id":
-			ev.id = string(value)
 		case "data":
 			data = append(data, bytes.Clone(value))
 		}
