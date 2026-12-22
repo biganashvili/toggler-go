@@ -21,8 +21,9 @@ const (
 // snapshot is one version of an environment's flags. It is never changed
 // after it is built.
 type snapshot struct {
-	etag  string
-	flags map[string]flag
+	etag    string
+	version int64 // the server's version, also the stream's event id
+	flags   map[string]flag
 }
 
 type flag struct {
@@ -33,7 +34,8 @@ type flag struct {
 
 func parseSnapshot(body []byte) (*snapshot, error) {
 	var doc struct {
-		Flags map[string]struct {
+		Version int64 `json:"version"`
+		Flags   map[string]struct {
 			Type  flagType        `json:"type"`
 			Value json.RawMessage `json:"value"`
 		} `json:"flags"`
@@ -41,7 +43,7 @@ func parseSnapshot(body []byte) (*snapshot, error) {
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, fmt.Errorf("reading snapshot: %w", err)
 	}
-	s := &snapshot{flags: make(map[string]flag, len(doc.Flags))}
+	s := &snapshot{version: doc.Version, flags: make(map[string]flag, len(doc.Flags))}
 	for key, f := range doc.Flags {
 		var v any
 		dec := json.NewDecoder(bytes.NewReader(f.Value))

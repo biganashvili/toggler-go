@@ -143,9 +143,11 @@ func (a *adapter) options(req initRequest, inst *instance) (toggler.Options, err
 		var err error
 		switch name {
 		case "mode":
-			if v != "polling" {
-				err = fmt.Errorf("mode %v is not supported yet", v)
+			s, ok := v.(string)
+			if !ok {
+				err = fmt.Errorf("want a string, got %v", v)
 			}
+			opts.Mode = toggler.Mode(s)
 		case "usageReporting":
 			if v != false {
 				err = errors.New("usage reporting is not supported yet")
