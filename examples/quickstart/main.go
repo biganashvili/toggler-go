@@ -3,6 +3,9 @@
 // away. See "Quickstart" in the README.
 //
 //	TOGGLER_SDK_KEY=ffs_... go run ./examples/quickstart
+//
+// TOGGLER_URL (default http://localhost:8080) and TOGGLER_FLAG (a boolean
+// flag; default new-checkout) point it elsewhere.
 package main
 
 import (
@@ -35,13 +38,14 @@ func main() {
 	}
 	client := openfeature.NewDefaultClient()
 	show := func(why string) {
-		d, _ := client.BooleanValueDetails(context.Background(), flag, false, openfeature.EvaluationContext{})
-		detail := string(d.Reason)
-		if d.ErrorCode != "" {
-			detail += ", " + string(d.ErrorCode)
+		// The error repeats details.ErrorCode, which is printed.
+		details, _ := client.BooleanValueDetails(context.Background(), flag, false, openfeature.EvaluationContext{})
+		reason := string(details.Reason)
+		if details.ErrorCode != "" {
+			reason += ", " + string(details.ErrorCode)
 		}
 		fmt.Printf("%s  %s = %v  (%s; provider %s)  %s\n",
-			time.Now().Format("15:04:05.000"), flag, d.Value, detail, client.State(), why)
+			time.Now().Format("15:04:05.000"), flag, details.Value, reason, client.State(), why)
 	}
 
 	// Print on every provider event: a change, going stale, coming back.
@@ -49,10 +53,10 @@ func main() {
 		openfeature.ProviderReady, openfeature.ProviderConfigChange,
 		openfeature.ProviderStale, openfeature.ProviderError,
 	} {
-		cb := func(d openfeature.EventDetails) {
+		cb := func(ev openfeature.EventDetails) {
 			why := string(typ)
-			if len(d.FlagChanges) > 0 {
-				why += fmt.Sprintf(" %v", d.FlagChanges)
+			if len(ev.FlagChanges) > 0 {
+				why += fmt.Sprintf(" %v", ev.FlagChanges)
 			}
 			show(why)
 		}

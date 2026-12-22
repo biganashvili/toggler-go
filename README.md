@@ -31,7 +31,7 @@ docker compose up --build -d
 until curl -fs localhost:8080/readyz >/dev/null; do sleep 1; done
 ```
 
-**2. Create a flag and an SDK key.** Until the admin UI arrives, use the REST API. Create the first admin, log in, then create a project, an environment and a flag:
+**2. Create a flag and an SDK key** through the REST API. Create the first admin, log in, then create a project, an environment and a flag:
 
 ```sh
 curl -fsS localhost:8080/api/v1/setup -H 'Content-Type: application/json' \
@@ -46,7 +46,7 @@ api localhost:8080/api/v1/projects/shop/flags -d '{"key":"new-checkout","type":"
 api -X POST localhost:8080/api/v1/projects/shop/environments/dev/sdk-keys
 ```
 
-The last command prints the SDK key as `"key": "ffs_..."`. It is shown only once.
+The last command prints the SDK key as `"key":"ffs_..."`. It is shown only once.
 
 **3. Run the example.** In a clone of this repository:
 
@@ -54,7 +54,7 @@ The last command prints the SDK key as `"key": "ffs_..."`. It is shown only once
 TOGGLER_SDK_KEY=ffs_... go run ./examples/quickstart
 ```
 
-It prints the flag at once, then every 10 seconds:
+`TOGGLER_URL` (default `http://localhost:8080`) and `TOGGLER_FLAG` (a boolean flag, default `new-checkout`) point it elsewhere. It prints the flag at once, then every 10 seconds:
 
 ```text
 10:15:02.114  new-checkout = false  (STATIC; provider READY)  PROVIDER_READY
@@ -81,9 +81,9 @@ To change it again, send the `revision` the last answer gave as `expected_revisi
 docker compose stop server
 ```
 
-The example keeps printing `new-checkout = true`. The provider logs its failed reconnects and falls back to polling. After 5 minutes without contact it reports `PROVIDER_STALE`, still serving the last value.
+The example keeps printing `new-checkout = true`. The provider logs its failed reconnects, and after the third, about 10 seconds in, it falls back to polling. After 5 minutes without contact it reports `PROVIDER_STALE`, still serving the last value.
 
-Start the server again with `docker compose start server`. The next poll, within a minute, brings the provider up to date, and `PROVIDER_READY` if it had gone stale. It polls every 30 seconds until it reopens the stream, within 5 minutes.
+Start the server again with `docker compose start server`. If the provider had fallen back, its next poll, within a minute, brings it up to date, and `PROVIDER_READY` if it had gone stale. It polls every 30 seconds until it reopens the stream, within 5 minutes.
 
 While the repositories are private, Go needs `GOPRIVATE=github.com/biganashvili/*` and Git access to GitHub to fetch modules.
 
