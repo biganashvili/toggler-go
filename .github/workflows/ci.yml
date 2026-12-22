@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# The conformance scenarios this provider supports so far. Streaming (#16)
+# and usage reporting (#29) add theirs.
+env:
+  SCENARIOS: >-
+    bootstrap-file-no-server,bootstrap-no-server,cold-start-no-server,
+    flag-removed,polling-not-modified,server-down-stale,slow-server,
+    type-mismatch,unauthorized,usage-off,value-changed-polling
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+          install-mode: goinstall
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  # The shared conformance suite (Toggler SPEC §7.3), from the image the main
+  # repository publishes. The package must grant this repository read access.
+  conformance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: go build -o adapter ./conformance/adapter
+      - name: Run the suite
+        run: |
+          ./adapter -addr 127.0.0.1:7000 2> adapter.log &
+          docker run --rm --network host ghcr.io/biganashvili/toggler-conformance:latest \
+            run --adapter http://127.0.0.1:7000 --only "$(echo $SCENARIOS | tr -d ' ')"
+      - name: Adapter log
+        if: failure()
+        run: cat adapter.log
