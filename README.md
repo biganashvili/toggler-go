@@ -20,6 +20,73 @@ enabled := client.Boolean(ctx, "new-checkout", false, openfeature.EvaluationCont
 
 `openfeature.SetProviderAndWait` returns an error when the first snapshot can't be fetched. If you call it, treat that error as non-fatal: the provider keeps retrying in the background.
 
+## Quickstart
+
+See a Go app pick up a flag change within seconds, and keep its values while the server is down. You need Docker, Go 1.26 and `curl`.
+
+**1. Start the server.** In a clone of [toggler](https://github.com/biganashvili/toggler):
+
+```sh
+docker compose up --build -d
+until curl -fs localhost:8080/readyz >/dev/null; do sleep 1; done
+```
+
+**2. Create a flag and an SDK key** through the REST API. Create the first admin, log in, then create a project, an environment and a flag:
+
+```sh
+curl -fsS localhost:8080/api/v1/setup -H 'Content-Type: application/json' \
+  -d '{"email":"admin@example.com","password":"change-me-please"}'
+curl -fsS -c cookies.txt localhost:8080/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"email":"admin@example.com","password":"change-me-please"}'
+
+api() { curl -fsS -b cookies.txt -H 'Content-Type: application/json' "$@"; echo; }
+api localhost:8080/api/v1/projects -d '{"key":"shop"}'
+api localhost:8080/api/v1/projects/shop/environments -d '{"key":"dev"}'
+api localhost:8080/api/v1/projects/shop/flags -d '{"key":"new-checkout","type":"boolean","value":false}'
+api -X POST localhost:8080/api/v1/projects/shop/environments/dev/sdk-keys
+```
+
+The last command prints the SDK key as `"key":"ffs_..."`. It is shown only once.
+
+**3. Run the example.** In a clone of this repository:
+
+```sh
+TOGGLER_SDK_KEY=ffs_... go run ./examples/quickstart
+```
+
+`TOGGLER_URL` (default `http://localhost:8080`) and `TOGGLER_FLAG` (a boolean flag, default `new-checkout`) point it elsewhere. It prints the flag at once, then every 10 seconds:
+
+```text
+10:15:02.114  new-checkout = false  (STATIC; provider READY)  PROVIDER_READY
+```
+
+**4. Change the flag.** In the first terminal:
+
+```sh
+api -X PUT localhost:8080/api/v1/projects/shop/flags/new-checkout/values/dev \
+  -d '{"value":true,"expected_revision":1}'
+```
+
+The example prints the change as soon as the stream delivers it, usually within a second:
+
+```text
+10:15:20.530  new-checkout = true  (STATIC; provider READY)  PROVIDER_CONFIGURATION_CHANGED [new-checkout]
+```
+
+To change it again, send the `revision` the last answer gave as `expected_revision`.
+
+**5. Stop the server.**
+
+```sh
+docker compose stop server
+```
+
+The example keeps printing `new-checkout = true`. The provider logs its failed reconnects, and after the third, about 10 seconds in, it falls back to polling. After 5 minutes without contact it reports `PROVIDER_STALE`, still serving the last value.
+
+Start the server again with `docker compose start server`. If the provider had fallen back, its next poll, within a minute, brings it up to date, and `PROVIDER_READY` if it had gone stale. It polls every 30 seconds until it reopens the stream, within 5 minutes.
+
+While the repositories are private, Go needs `GOPRIVATE=github.com/biganashvili/*` and Git access to GitHub to fetch modules.
+
 ## Options
 
 | Option | Default | |
