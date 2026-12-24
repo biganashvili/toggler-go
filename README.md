@@ -98,6 +98,7 @@ While the repositories are private, Go needs `GOPRIVATE=github.com/biganashvili/
 | `BootstrapFile` | none | The path of a file holding such a snapshot. |
 | `RequestTimeout` | 10s | The limit for one request. |
 | `StaleAfter` | 5m | How long without a successful fetch before `PROVIDER_STALE`. |
+| `DisableUsageReporting` | `false` | Set it to stop reporting how often each flag is evaluated. |
 | `HTTPClient` | a new `http.Client` | For proxies and custom TLS. |
 | `Logger` | `slog.Default()` | Where the provider logs. It never writes to stdout itself. |
 
@@ -116,18 +117,17 @@ While the repositories are private, Go needs `GOPRIVATE=github.com/biganashvili/
 - **Staleness:** after `StaleAfter` without a successful fetch or a stream event or heartbeat, it emits `PROVIDER_STALE` and keeps serving the last snapshot. The next success brings `PROVIDER_READY`.
 - **Changes:** a new snapshot that differs emits `PROVIDER_CONFIGURATION_CHANGED` naming the flags that were added, removed or changed.
 - **Rejected key (`401`):** the provider logs an error, emits `PROVIDER_ERROR`, keeps the last snapshot, and retries every 5 minutes.
+- **Usage:** the provider counts evaluations of each flag in the snapshot, at most 10,000 flags, and sends the counts to `/sdk/v1/usage` every minute and on `Shutdown`. If a report fails, it logs a warning and drops that minute's counts: it never retries them or keeps them, so an unreachable server costs no memory. Shutdown waits at most `RequestTimeout` for the last report.
 
 ## Conformance
 
-The provider passes the Toggler conformance suite in CI (`.github/workflows/ci.yml`). Usage reporting is not supported yet. To run the suite locally against the test adapter:
+The provider passes the Toggler conformance suite in CI (`.github/workflows/ci.yml`). To run the suite locally against the test adapter:
 
 ```sh
 go run ./conformance/adapter -addr 127.0.0.1:7000 &
 docker run --rm --network host ghcr.io/biganashvili/toggler-conformance \
-  run --adapter http://127.0.0.1:7000 --only <scenarios>
+  run --adapter http://127.0.0.1:7000
 ```
-
-The CI workflow lists the scenarios that apply so far.
 
 ## License
 

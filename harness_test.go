@@ -42,6 +42,7 @@ type fakeServer struct {
 	mode     serverMode
 	requests []*http.Request
 	times    []time.Time // when each request arrived, on the fake clock
+	usage    []usageReport
 
 	// Streams (SPEC §4.2).
 	streamRefused bool          // /sdk/v1/stream answers 503
@@ -146,22 +147,32 @@ func (s *fakeServer) flagRequests() []string {
 	return out
 }
 
-// gaps returns the time between consecutive requests, from request from on.
-func (s *fakeServer) gaps(from int) []time.Duration {
+// fetches returns the times of the requests for flags or the stream,
+// leaving out usage reports.
+func (s *fakeServer) fetches() []time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []time.Duration
-	for i := max(from, 1); i < len(s.times); i++ {
-		out = append(out, s.times[i].Sub(s.times[i-1]))
+	var out []time.Time
+	for i, r := range s.requests {
+		if r.URL.Path != "/sdk/v1/usage" {
+			out = append(out, s.times[i])
+		}
 	}
 	return out
 }
 
-func (s *fakeServer) requestCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.requests)
+// gaps returns the time between consecutive fetches, from fetch from on.
+func (s *fakeServer) gaps(from int) []time.Duration {
+	times := s.fetches()
+	var out []time.Duration
+	for i := max(from, 1); i < len(times); i++ {
+		out = append(out, times[i].Sub(times[i-1]))
+	}
+	return out
 }
+
+// requestCount returns how many fetches there have been.
+func (s *fakeServer) requestCount() int { return len(s.fetches()) }
 
 func (s *fakeServer) RoundTrip(r *http.Request) (*http.Response, error) {
 	s.mu.Lock()
@@ -264,6 +275,10 @@ func (s *fakeServer) handle(w http.ResponseWriter, r *http.Request, mode serverM
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if r.Method == http.MethodPost && r.URL.Path == "/sdk/v1/usage" {
+		s.recordUsage(w, r)
+		return
+	}
 	if r.Method != http.MethodGet || r.URL.Path != "/sdk/v1/flags" {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -277,6 +292,38 @@ func (s *fakeServer) handle(w http.ResponseWriter, r *http.Request, mode serverM
 	}
 	w.Header().Set("ETag", etag)
 	_, _ = w.Write(snapshotJSON(s.version, s.flags))
+}
+
+// usageReport is a POST /sdk/v1/usage body (SPEC §4.3).
+type usageReport struct {
+	WindowStart time.Time        `json:"window_start"`
+	WindowEnd   time.Time        `json:"window_end"`
+	Flags       map[string]int64 `json:"flags"`
+}
+
+// recordUsage accepts a usage report like the real server, rejecting
+// anything that isn't exactly the SPEC §4.3 format.
+func (s *fakeServer) recordUsage(w http.ResponseWriter, r *http.Request) {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	var rep usageReport
+	if err := dec.Decode(&rep); err != nil || rep.Flags == nil ||
+		rep.WindowStart.IsZero() || rep.WindowEnd.Before(rep.WindowStart) ||
+		r.Header.Get("Content-Type") != "application/json" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.usage = append(s.usage, rep)
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// usageReports returns the usage reports accepted so far.
+func (s *fakeServer) usageReports() []usageReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]usageReport(nil), s.usage...)
 }
 
 // snapshotJSON encodes flags in the GET /sdk/v1/flags format.
