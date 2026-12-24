@@ -85,8 +85,6 @@ The example keeps printing `new-checkout = true`. The provider logs its failed r
 
 Start the server again with `docker compose start server`. If the provider had fallen back, its next poll, within a minute, brings it up to date, and `PROVIDER_READY` if it had gone stale. It polls every 30 seconds until it reopens the stream, within 5 minutes.
 
-While the repositories are private, Go needs `GOPRIVATE=github.com/biganashvili/*` and Git access to GitHub to fetch modules.
-
 ## Options
 
 | Option | Default | |
