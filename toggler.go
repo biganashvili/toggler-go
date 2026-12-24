@@ -43,8 +43,12 @@ type Options struct {
 	BootstrapFile  string // or the path of a file holding one
 	RequestTimeout time.Duration
 	StaleAfter     time.Duration
-	HTTPClient     *http.Client
-	Logger         *slog.Logger
+	// DisableUsageReporting stops the provider reporting how often each flag
+	// is evaluated (SPEC §7.1 usageReporting: false). Reporting is on by
+	// default.
+	DisableUsageReporting bool
+	HTTPClient            *http.Client
+	Logger                *slog.Logger
 }
 
 const providerName = "toggler"
@@ -56,6 +60,7 @@ type Provider struct {
 	log     *slog.Logger
 	current atomic.Pointer[snapshot] // nil until the first snapshot
 	events  chan openfeature.Event
+	usage   *usage // nil when usage reporting is off
 
 	ctx      context.Context // ends at Shutdown
 	mu       sync.Mutex      // orders starting the loop against Shutdown
@@ -101,17 +106,23 @@ func New(opts Options) (*Provider, error) {
 	}
 	base := strings.TrimRight(opts.BaseURL, "/")
 	ctx, stop := context.WithCancel(context.Background())
+	var u *usage
+	if !opts.DisableUsageReporting {
+		u = newUsage()
+	}
 	return &Provider{
 		opts: opts,
 		client: &client{
 			http:      opts.HTTPClient,
 			url:       base + "/sdk/v1/flags",
 			streamURL: base + "/sdk/v1/stream",
+			usageURL:  base + "/sdk/v1/usage",
 			key:       opts.SDKKey,
 			timeout:   opts.RequestTimeout,
 		},
 		log:    opts.Logger,
 		events: make(chan openfeature.Event, 16),
+		usage:  u,
 		ctx:    ctx,
 		stop:   stop,
 	}, nil
@@ -151,6 +162,9 @@ func (p *Provider) Init(openfeature.EvaluationContext) error {
 	p.mu.Lock()
 	if p.ctx.Err() == nil { // not shut down meanwhile
 		p.stopped.Go(func() { l.run(p.ctx) })
+		if p.usage != nil {
+			p.stopped.Go(func() { p.reportUsage(p.ctx) })
+		}
 	}
 	p.mu.Unlock()
 	if first == nil {
@@ -187,12 +201,16 @@ func (p *Provider) loadBootstrap() *snapshot {
 	return snap
 }
 
-// Shutdown stops the background work.
+// Shutdown stops the background work and sends the usage counted since the
+// last report, waiting at most RequestTimeout for it.
 func (p *Provider) Shutdown() {
 	p.stopOnce.Do(func() {
 		p.mu.Lock()
 		p.stop()
 		p.mu.Unlock()
 		p.stopped.Wait()
+		if p.usage != nil {
+			p.flushUsage()
+		}
 	})
 }

@@ -8,15 +8,6 @@ on:
 permissions:
   contents: read
 
-# The conformance scenarios this provider supports so far. Usage reporting
-# (#29) adds usage-counts.
-env:
-  SCENARIOS: >-
-    bootstrap-file-no-server,bootstrap-no-server,cold-start-no-server,
-    flag-removed,polling-not-modified,server-down-stale,slow-server,
-    stream-drops,type-mismatch,unauthorized,usage-off,
-    value-changed-polling,value-changed-streaming
-
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -62,7 +53,7 @@ jobs:
         run: |
           ./adapter -addr 127.0.0.1:7000 2> adapter.log &
           docker run --rm --network host ghcr.io/biganashvili/toggler-conformance:latest \
-            run --adapter http://127.0.0.1:7000 --only "$(echo $SCENARIOS | tr -d ' ')"
+            run --adapter http://127.0.0.1:7000
       - name: Adapter log
         if: failure()
         run: cat adapter.log

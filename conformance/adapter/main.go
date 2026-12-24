@@ -149,9 +149,11 @@ func (a *adapter) options(req initRequest, inst *instance) (toggler.Options, err
 			}
 			opts.Mode = toggler.Mode(s)
 		case "usageReporting":
-			if v != false {
-				err = errors.New("usage reporting is not supported yet")
+			on, ok := v.(bool)
+			if !ok {
+				err = fmt.Errorf("want a boolean, got %v", v)
 			}
+			opts.DisableUsageReporting = !on
 		case "pollInterval":
 			opts.PollInterval, err = duration(v)
 		case "requestTimeout":

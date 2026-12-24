@@ -12,11 +12,12 @@ import (
 // maxSnapshotBytes bounds what one fetch or stream event reads.
 const maxSnapshotBytes = 64 << 20
 
-// client talks to the SDK endpoints (SPEC §4.1, §4.2).
+// client talks to the SDK endpoints (SPEC §4.1–4.3).
 type client struct {
 	http      *http.Client
 	url       string // GET /sdk/v1/flags
 	streamURL string // GET /sdk/v1/stream
+	usageURL  string // POST /sdk/v1/usage
 	key       string
 	timeout   time.Duration
 }

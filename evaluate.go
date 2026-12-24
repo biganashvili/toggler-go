@@ -68,6 +68,7 @@ func resolve[T any](p *Provider, key string, def T, typ flagType, value func(fla
 	if !found {
 		return failed(def, openfeature.NewFlagNotFoundResolutionError("flag "+key+" is not in the snapshot"))
 	}
+	p.usage.count(key) // only keys in the snapshot, which the server knows
 	v, ok := value(f)
 	if f.typ != typ || !ok {
 		return failed(def, openfeature.NewTypeMismatchResolutionError("flag "+key+" is a "+string(f.typ)))
